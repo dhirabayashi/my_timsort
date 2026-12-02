@@ -8,8 +8,25 @@ import kotlin.math.min
 object TimsortSkippingKnownComparisons: Sorter {
     private const val MIN_GALLOP = 7
 
-    private class MergeState<T>(val work: Array<T>) {
+    private class MergeState<T>(array: Array<T>, val work: Array<T>) {
+        private val array: Any = array
+
+        /**
+         * マージ先の配列。Any 型で持ち、キャストして取り出す。
+         *
+         * JIT（HotSpot の C2）は、Array<T> 型（Object[]）の引数の配列への代入では、配列がちょうど Object[] だと推測する。
+         * Integer[] などを渡すとこの推測が外れて再コンパイルが起き、外れ方によって速さが実行ごとに変わる。
+         * Any 型からのキャストでは実際の配列の型（Integer[] など）が記録され、JIT はそれを使うので推測が外れない
+         */
+        @Suppress("UNCHECKED_CAST")
+        val a: Array<T> get() = array as Array<T>
+
         var minGallop = MIN_GALLOP
+
+        // ギャロップモードのメソッドとの添字の受け渡し用
+        var leftIndex = 0
+        var rightIndex = 0
+        var dest = 0
     }
 
     override fun <T> sort(a: Array<T>, fromIndex: Int, toIndex: Int, c: Comparator<in T>) {
@@ -27,7 +44,7 @@ object TimsortSkippingKnownComparisons: Sorter {
             return
         }
 
-        val state = MergeState(a.copyOfRange(fromIndex, fromIndex + size / 2))
+        val state = MergeState(a, a.copyOfRange(fromIndex, fromIndex + size / 2))
 
         val runStack = RunStack(40)
 
@@ -229,9 +246,9 @@ object TimsortSkippingKnownComparisons: Sorter {
         }
 
         if (rightStart - trimmedLeftStart <= trimmedEnd - rightStart) {
-            mergeLo(a, c, trimmedLeftStart, rightStart, trimmedEnd, state)
+            mergeLo(c, trimmedLeftStart, rightStart, trimmedEnd, state)
         } else {
-            mergeHi(a, c, trimmedLeftStart, rightStart, trimmedEnd, state)
+            mergeHi(c, trimmedLeftStart, rightStart, trimmedEnd, state)
         }
     }
 
@@ -303,7 +320,8 @@ object TimsortSkippingKnownComparisons: Sorter {
         return ok
     }
 
-    private fun <T> mergeLo(a: Array<T>, c: Comparator<in T>, leftStart: Int, rightStart: Int, end: Int, state: MergeState<T>) {
+    private fun <T> mergeLo(c: Comparator<in T>, leftStart: Int, rightStart: Int, end: Int, state: MergeState<T>) {
+        val a = state.a
         val work = state.work
         val leftLength = rightStart - leftStart
         System.arraycopy(a, leftStart, work, 0, leftLength)
@@ -316,13 +334,13 @@ object TimsortSkippingKnownComparisons: Sorter {
         a[dest++] = a[rightIndex++]
 
         var minGallop = state.minGallop
-        var galloping = false
         var leftWins = 0
         var rightWins = 0
 
         // 範囲を狭める処理により左側の末尾が最大なのはわかっており、最後に置くので残り1個になったら抜ける
-        while (leftIndex != leftLength - 1 && rightIndex != end) {
-            if (!galloping) {
+        if (leftIndex != leftLength - 1 && rightIndex != end) outer@ while (true) {
+            // 通常モード。呼び出しを含まない内側のループにする
+            while (true) {
                 if (c.compare(work[leftIndex], a[rightIndex]) <= 0) {
                     a[dest] = work[leftIndex]
                     leftIndex++
@@ -336,12 +354,46 @@ object TimsortSkippingKnownComparisons: Sorter {
                 }
                 dest++
 
-                if (leftWins >= minGallop || rightWins >= minGallop) {
-                    galloping = true
+                if (leftIndex == leftLength - 1 || rightIndex == end) {
+                    break@outer
                 }
-                continue
+                if (leftWins >= minGallop || rightWins >= minGallop) {
+                    break
+                }
             }
 
+            // 頻度の低いギャロップモードは別メソッドにして、通常モードのループを小さく保つ
+            state.leftIndex = leftIndex
+            state.rightIndex = rightIndex
+            state.dest = dest
+            state.minGallop = minGallop
+            val finished = gallopLo(c, leftLength, end, state)
+            leftIndex = state.leftIndex
+            rightIndex = state.rightIndex
+            dest = state.dest
+            minGallop = state.minGallop
+            if (finished) {
+                break
+            }
+            leftWins = 0
+            rightWins = 0
+        }
+
+        finishLo(a, work, leftIndex, rightIndex, dest, leftLength, end)
+        state.minGallop = max(minGallop, 1)
+    }
+
+    /** ギャロップモード。マージが終わったら true、通常モードに戻るなら false を返す。添字は state で受け渡す */
+    private fun <T> gallopLo(c: Comparator<in T>, leftLength: Int, end: Int, state: MergeState<T>): Boolean {
+        val a = state.a
+        val work = state.work
+        var leftIndex = state.leftIndex
+        var rightIndex = state.rightIndex
+        var dest = state.dest
+        var minGallop = state.minGallop
+        var finished = true
+
+        while (leftIndex != leftLength - 1 && rightIndex != end) {
             val leftEnd = upperBound(work, leftIndex, leftLength, a[rightIndex], c, searchStart = leftIndex)
             val leftCount = leftEnd - leftIndex
             System.arraycopy(work, leftIndex, a, dest, leftCount)
@@ -378,23 +430,31 @@ object TimsortSkippingKnownComparisons: Sorter {
 
             minGallop--
             if (leftCount < MIN_GALLOP && rightCount < MIN_GALLOP) {
-                galloping = false
-                leftWins = 0
-                rightWins = 0
                 minGallop = max(minGallop, 0) + 2
+                finished = false
+                break
             }
         }
 
+        state.leftIndex = leftIndex
+        state.rightIndex = rightIndex
+        state.dest = dest
+        state.minGallop = minGallop
+        return finished
+    }
+
+    /** マージの最後の片付け。1 つのマージで 1 回だけ */
+    private fun <T> finishLo(a: Array<T>, work: Array<T>, leftIndex: Int, rightIndex: Int, dest: Int, leftLength: Int, end: Int) {
         if (rightIndex == end) {
             System.arraycopy(work, leftIndex, a, dest, leftLength - leftIndex)
         } else {
             System.arraycopy(a, rightIndex, a, dest, end - rightIndex)
             a[end - 1] = work[leftIndex]
         }
-        state.minGallop = max(minGallop, 1)
     }
 
-    private fun <T> mergeHi(a: Array<T>, c: Comparator<in T>, leftStart: Int, rightStart: Int, end: Int, state: MergeState<T>) {
+    private fun <T> mergeHi(c: Comparator<in T>, leftStart: Int, rightStart: Int, end: Int, state: MergeState<T>) {
+        val a = state.a
         val work = state.work
         val rightLength = end - rightStart
         System.arraycopy(a, rightStart, work, 0, rightLength)
@@ -407,13 +467,13 @@ object TimsortSkippingKnownComparisons: Sorter {
         a[dest--] = a[leftIndex--]
 
         var minGallop = state.minGallop
-        var galloping = false
         var leftWins = 0
         var rightWins = 0
 
         // 範囲を狭める処理により右側の先頭が最小なのはわかっており最後に置くので、残り1個になったら抜ける
-        while (leftIndex >= leftStart && rightIndex != 0) {
-            if (!galloping) {
+        if (leftIndex >= leftStart && rightIndex != 0) outer@ while (true) {
+            // 通常モード。呼び出しを含まない内側のループにする
+            while (true) {
                 if (c.compare(a[leftIndex], work[rightIndex]) > 0) {
                     a[dest] = a[leftIndex]
                     leftIndex--
@@ -427,12 +487,46 @@ object TimsortSkippingKnownComparisons: Sorter {
                 }
                 dest--
 
-                if (leftWins >= minGallop || rightWins >= minGallop) {
-                    galloping = true
+                if (leftIndex < leftStart || rightIndex == 0) {
+                    break@outer
                 }
-                continue
+                if (leftWins >= minGallop || rightWins >= minGallop) {
+                    break
+                }
             }
 
+            // 頻度の低いギャロップモードは別メソッドにして、通常モードのループを小さく保つ
+            state.leftIndex = leftIndex
+            state.rightIndex = rightIndex
+            state.dest = dest
+            state.minGallop = minGallop
+            val finished = gallopHi(c, leftStart, state)
+            leftIndex = state.leftIndex
+            rightIndex = state.rightIndex
+            dest = state.dest
+            minGallop = state.minGallop
+            if (finished) {
+                break
+            }
+            leftWins = 0
+            rightWins = 0
+        }
+
+        finishHi(a, work, leftIndex, rightIndex, leftStart)
+        state.minGallop = max(minGallop, 1)
+    }
+
+    /** ギャロップモード。マージが終わったら true、通常モードに戻るなら false を返す。添字は state で受け渡す */
+    private fun <T> gallopHi(c: Comparator<in T>, leftStart: Int, state: MergeState<T>): Boolean {
+        val a = state.a
+        val work = state.work
+        var leftIndex = state.leftIndex
+        var rightIndex = state.rightIndex
+        var dest = state.dest
+        var minGallop = state.minGallop
+        var finished = true
+
+        while (leftIndex >= leftStart && rightIndex != 0) {
             val leftFrom = upperBound(a, leftStart, leftIndex + 1, work[rightIndex], c, searchStart = leftIndex)
             val leftCount = leftIndex + 1 - leftFrom
             System.arraycopy(a, leftFrom, a, dest - leftCount + 1, leftCount)
@@ -469,20 +563,27 @@ object TimsortSkippingKnownComparisons: Sorter {
 
             minGallop--
             if (leftCount < MIN_GALLOP && rightCount < MIN_GALLOP) {
-                galloping = false
-                leftWins = 0
-                rightWins = 0
                 minGallop = max(minGallop, 0) + 2
+                finished = false
+                break
             }
         }
 
+        state.leftIndex = leftIndex
+        state.rightIndex = rightIndex
+        state.dest = dest
+        state.minGallop = minGallop
+        return finished
+    }
+
+    /** マージの最後の片付け。1 つのマージで 1 回だけ */
+    private fun <T> finishHi(a: Array<T>, work: Array<T>, leftIndex: Int, rightIndex: Int, leftStart: Int) {
         if (leftIndex < leftStart) {
             System.arraycopy(work, 0, a, leftStart, rightIndex + 1)
         } else {
             System.arraycopy(a, leftStart, a, leftStart + 1, leftIndex + 1 - leftStart)
             a[leftStart] = work[0]
         }
-        state.minGallop = max(minGallop, 1)
     }
 
     private fun computeMinRun(size: Int): Int {
