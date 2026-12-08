@@ -33,6 +33,7 @@ val STEPS: List<Step> = listOf(
     Step(ImmatureTimsortWithGalloping, Goal.GALLOPING),
     Step(TimsortWithAdaptiveMinGallop),
     Step(TimsortSkippingKnownComparisons),
+    Step(TimsortStoppingForcedRunAtMinRun),
 )
 
 class Step(val sorter: Sorter, vararg val newGoals: Goal)
