@@ -34,6 +34,7 @@ val STEPS: List<Step> = listOf(
     Step(TimsortWithAdaptiveMinGallop),
     Step(TimsortSkippingKnownComparisons),
     Step(TimsortStoppingForcedRunAtMinRun),
+    Step(TimsortWithRightLeaningBinaryInsertion, Goal.JDK_PARITY),
 )
 
 class Step(val sorter: Sorter, vararg val newGoals: Goal)
